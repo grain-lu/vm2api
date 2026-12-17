@@ -1461,7 +1461,11 @@ impl NodeRuntimeState {
         let freer = st.apply_telemetry_scoped_at(upd, control_plane_only, source, now_ms);
         // Only timestamp the response at ingress. The same headers can be replayed
         // at lease release, after a later official query has already completed.
+        // Official-probe readings are admission facts, not traffic observations: they
+        // must never enter the passive sample cache (else the next ingest would merge
+        // them back into `unified.headers` and the probe would suppress itself).
         if source == TelemetrySource::DataPlane
+            && !upd.quota_official_probe.unwrap_or(false)
             && let Some(account) = account
         {
             if st.quota_sample_account.as_ref() != Some(account) {

@@ -123,6 +123,13 @@ pub struct NodeTelemetryUpdate {
     pub quota_util_7d_pct: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_fable_util_7d_pct: Option<f32>,
+    /// True when the quota fields of this update come from the official `/usage` probe of the
+    /// account rather than from passive traffic response headers. Such readings are admission
+    /// facts only: the node-state book must NOT record them into `quota_samples` (the passive
+    /// sample cache), or a probe reading would masquerade as live traffic and feed back into
+    /// `unified.headers` through the merge path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_official_probe: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

@@ -7634,6 +7634,14 @@ impl SchedulerEngine {
             .unwrap_or(0)
     }
 
+    /// Whether the node key exists in the current config snapshot. Telemetry for
+    /// unconfigured keys would silently materialize runtime state (`get_or_ensure_node_state`)
+    /// without ever being scheduled; callers that resolve a node from an external id
+    /// (e.g. the official-quota probe bridge) check this before pushing.
+    pub fn node_configured(&self, node_key: &str) -> bool {
+        self.config.load().get_node(node_key).is_some()
+    }
+
     /// Helper for tests & observability to inspect current active sessions on a node.
     pub fn node_active_sessions(&self, node_key: &str) -> usize {
         self.nodes

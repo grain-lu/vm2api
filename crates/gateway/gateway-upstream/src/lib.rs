@@ -551,25 +551,85 @@ mod tests {
     fn official_probe_admission_gates_and_recovers() {
         use vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission;
 
-        let engine = sample_engine_with_claude_vm();
+        // A dedicated engine whose node carries an account session key (production shape:
+        // the node key uses the VM id, the ingest path the account UUID — they differ here
+        // on purpose, and the sample-cache guard keys off that account).
+        let engine = {
+            let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+            let snap = ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm1"),
+                    provider: Provider::Anthropic,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 2,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: Some(CompactString::const_new("acct-123")),
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("claude_vm:vm1"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            engine.bootstrap(BootstrapRequest {
+                controller_epoch: CompactString::const_new("ep-1"),
+                role: Role::Leader,
+                config_version: Some(1),
+                config_snapshot: snap,
+                active_sticky_bindings: vec![],
+                active_penalties: vec![],
+                initial_telemetry: vec![],
+                sticky_reset_watermarks: vec![],
+                ..Default::default()
+            });
+            engine
+        };
         engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
         let future_reset_ms = engine.now_ms() + 3_600_000;
-        let future_reset_iso = {
-            let mut buf = String::new();
-            let secs = future_reset_ms / 1000;
-            // RFC 3339 via the shared helper for readability of the failure diff.
-            let _ = secs;
-            let iso = vm2_sched_helpers::dataplane::window::iso(future_reset_ms as f64);
-            iso.clone_into(&mut buf);
-            buf
-        };
+        let future_reset_iso = vm2_sched_helpers::dataplane::window::iso(future_reset_ms as f64);
+        let probed_at_iso =
+            vm2_sched_helpers::dataplane::window::iso(engine.now_ms() as f64 - 60_000.0);
 
+        // The node is configured with an account session key (production shape: the node key
+        // uses the VM id, the ingest path the account UUID — they differ here on purpose).
         // 1. Blocked: probe says rejected/100% with a future reset, header sample is older.
         let unified = serde_json::json!({
             "official": { "5h": { "utilization": 1.0, "reset": future_reset_iso, "status": "rejected" } },
             "headers": { "5h": { "utilization": 0.30, "reset": future_reset_iso, "status": "allowed" } },
             "quota_observed_at": {
-                "official": { "5h": future_reset_iso },
+                "official": { "5h": probed_at_iso },
                 "headers": { "5h": "2020-01-01T00:00:00.000Z" },
             },
         });
@@ -586,6 +646,7 @@ mod tests {
                     quota_util_7d_pct: facts.util_7d_pct,
                     quota_reset_5h_at_ms: facts.reset_5h_at_ms.map(Some),
                     quota_reset_7d_at_ms: facts.reset_7d_at_ms.map(Some),
+                    quota_official_probe: Some(true),
                     ..Default::default()
                 }],
             },
@@ -608,41 +669,37 @@ mod tests {
             "gate reason must be QuotaGateReached, got {:?}",
             vm1.restrict_reasons
         );
+        // The official probe fact must NOT masquerade as a passive traffic sample: the
+        // quota_samples cache stays empty, or the next ingest would merge it back into
+        // `unified.headers` and suppress the very probe that produced it.
+        let samples = engine.node_quota_samples("claude_vm:vm1", "acct-123");
+        assert!(
+            samples.iter().all(|s| s.is_none()),
+            "official probe fact leaked into the passive sample cache: {samples:?}"
+        );
 
-        // 2. Recovery: a later probe reads the window healthy again at 30%.
+        // 2. Fail-closed: a later healthy probe pushes NOTHING — the gate releases at the
+        // reset boundary (`effective_quota_5h_pct`), not by a recovery push.
         let recovered = serde_json::json!({
             "official": { "5h": { "utilization": 0.30, "reset": future_reset_iso, "status": "allowed" } },
             "headers": { "5h": { "utilization": 0.30, "reset": future_reset_iso, "status": "allowed" } },
             "quota_observed_at": {
-                "official": { "5h": future_reset_iso },
+                "official": { "5h": probed_at_iso },
                 "headers": { "5h": "2020-01-01T00:00:00.000Z" },
             },
         });
-        let facts = official_quota_admission(Some(&recovered), engine.now_ms())
-            .expect("recovery probe must push the fresh reading");
-        engine.update_telemetry_from(
-            source,
-            TelemetryBatchRequest {
-                source,
-                nodes: vec![NodeTelemetryUpdate {
-                    node_key: CompactString::const_new("claude_vm:vm1"),
-                    quota_util_5h_pct: facts.util_5h_pct,
-                    quota_util_7d_pct: facts.util_7d_pct,
-                    ..Default::default()
-                }],
-            },
+        assert!(
+            official_quota_admission(Some(&recovered), engine.now_ms()).is_none(),
+            "healthy probe must not push a recovery"
         );
+        // The blocked fact is still installed until its reset boundary.
         let live = engine.live_snapshot();
         let vm1 = live
             .nodes
             .iter()
             .find(|n| n.node_key.as_str() == "claude_vm:vm1")
             .unwrap();
-        assert!(
-            (vm1.quota_util_5h_pct - 30.0).abs() < 0.01,
-            "recovery installed"
-        );
-        assert!(!vm1.restricted, "gate must reopen");
+        assert!(vm1.restricted, "gate stays closed until the reset boundary");
     }
 
     #[test]
